@@ -180,3 +180,140 @@ def test_connection_ownership():
 
     assert async_to_sync(run)(borrowed=True) == get_ident()
     asyncio.run(run(borrowed=False))
+
+
+def test_renew_during_publication(tmp_path):
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    from django_abxbus import LeasedProjection
+
+    until = timezone.now() + timedelta(minutes=1)
+    renewed = until + timedelta(minutes=1)
+    package = Package.objects.create(name="Django", version=version("Django"), scan_until=until)
+    output = tmp_path / "requirements.txt"
+
+    @db_context()
+    async def run():
+        bus = EventBus()
+        scan = LeasedProjection(bus, Package.objects.all(), lease_field="scan_until")
+        writing, resume = Event(), Event()
+
+        async def start(event):
+            await scan.begin(package.pk, event, until, package.name)
+
+        def write(row, name):
+            writing.set()
+            assert resume.wait(5)
+            return output.write_text(f"{name}=={row.version}\n")
+
+        async def publish(event):
+            await scan.publish(
+                package.pk,
+                event,
+                prepare=lambda expiry: Package.objects.get(pk=package.pk, scan_until=expiry),
+                write=write,
+            )
+
+        bus.on(ScanEvent, start)
+        bus.on(ScanCompletedEvent, publish)
+        try:
+            request = await run_event_now(bus.emit(ScanEvent(names=[package.pk])))
+            complete = ScanCompletedEvent(event_parent_id=request.event_id)
+            pending = asyncio.create_task(run_event_now(bus.emit(complete)))
+            try:
+                assert await asyncio.to_thread(writing.wait, 5)
+                assert await scan.renew_lease(package.pk, renewed) is True
+            finally:
+                resume.set()
+                await pending
+            lease = await scan.finish(package.pk, complete)
+            assert lease.expires_at == renewed
+            assert lease.published == output.stat().st_size
+            assert await scan.finish(package.pk, complete) is None
+            assert await scan.renew_lease(package.pk, renewed) is None
+        finally:
+            await bus.destroy()
+
+    asyncio.run(run())
+    package.refresh_from_db()
+    assert package.scan_until == renewed
+    assert output.read_text() == f"Django=={version('Django')}\n"
+
+
+def test_stale_completion_cannot_change_the_next_scan():
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    from django_abxbus import LeasedProjection
+
+    until = timezone.now() + timedelta(minutes=1)
+    package = Package.objects.create(name="abxbus", version=version("abxbus"), scan_until=until)
+
+    @db_context()
+    async def run():
+        bus = EventBus()
+        scan = LeasedProjection(bus, Package.objects.all(), lease_field="scan_until")
+
+        async def start(event):
+            await scan.begin(package.pk, event, until, package.name)
+
+        bus.on(ScanEvent, start)
+        try:
+            first = await run_event_now(bus.emit(ScanEvent(names=[package.pk])))
+            stale = await run_event_now(bus.emit(ScanCompletedEvent(event_parent_id=first.event_id)))
+
+            async def restart():
+                return await run_event_now(bus.emit(ScanEvent(names=[package.pk])))
+
+            # Discovery can yield to another request between reading the parent ID and saving a record.
+            await scan.publish(package.pk, stale, before=restart, prepare=lambda expiry: package, write=lambda row, name: row.delete())
+            assert await scan.finish(package.pk, stale) is None
+            await Package.objects.filter(pk=package.pk).aupdate(scan_until=None)
+            assert await scan.renew_lease(package.pk, until + timedelta(minutes=1)) is False
+            assert (await Package.objects.aget(pk=package.pk)).scan_until is None
+        finally:
+            await bus.destroy()
+
+    asyncio.run(run())
+
+
+def test_trace_saves_and_handler_timings(caplog, capsys):
+    import logging
+
+    from django_abxbus import WriteTrace
+
+    logger = logging.getLogger("inventory")
+    caplog.set_level(logging.INFO, logger=logger.name)
+    trace = WriteTrace(logger, enabled=lambda: True, context=lambda event: f"package={event.name}")
+
+    @trace.trace("inventory.store")
+    def store(event):
+        return save_package(event)
+
+    @trace.trace("inventory.update")
+    async def update(event):
+        with trace.span("inventory.record"):
+            return await trace.save(store, event)
+
+    @db_context()
+    async def run():
+        bus = EventBus()
+        bus.on(PackageFoundEvent, update)
+        try:
+            event = await run_event_now(bus.emit(PackageFoundEvent(name="Django", version=version("Django"))))
+            row, created = await event.event_result()
+            assert created and row.pk == "Django"
+        finally:
+            await bus.destroy()
+
+    asyncio.run(run())
+    assert "PERF_TRACE label=store package=Django before_ms=0.0" in caplog.text
+    assert "queries=" in caplog.text and "driver_ms=" in caplog.text
+    assert [line.split()[1] for line in capsys.readouterr().err.splitlines() if line.startswith("PERF_TRACE")] == [
+        "label=inventory.store",
+        "label=inventory.record",
+        "label=inventory.update",
+    ]

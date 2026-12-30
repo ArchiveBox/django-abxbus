@@ -4,19 +4,27 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import inspect
+import logging
+import sys
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Hashable, Iterable
-from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass
+from datetime import datetime
+from functools import wraps
+from typing import TYPE_CHECKING, Any, Generic, NamedTuple, TypeVar
 from weakref import WeakValueDictionary
 
 from asgiref.sync import AsyncToSync, ThreadSensitiveContext, sync_to_async
-from django.db import connection, connections
+from django.db import close_old_connections, connection, connections
+from django.utils import timezone
 
 # Import the event runtime only when needed. Idle workers can poll the ORM
 # without initializing the event validators.
 if TYPE_CHECKING:
     from abxbus import BaseEvent, EventBus
+    from django.db.models import QuerySet
 
 T = TypeVar("T")
 E = TypeVar("E", bound="BaseEvent[Any]")
@@ -136,6 +144,88 @@ async def measure_write(callback: Callable[..., T], *args, **kwargs) -> tuple[T,
     return result, WriteTiming(entered - queued, finished - entered, cpu, queries, driver, time.monotonic() - finished)
 
 
+class WriteTrace(Generic[E]):
+    """Measure how long an event waits for the database and how long its handler runs.
+
+    Create one instance for related handlers. Supply a logger and, optionally, functions that return
+    the event's timestamp and a safe label for the log. Timings and SQL counts belong to each call.
+    """
+
+    def __init__(
+        self,
+        logger: logging.Logger,
+        *,
+        enabled: Callable[[], bool] | None = None,
+        timestamp: Callable[[E], datetime | None] | None = None,
+        context: Callable[[E], str] | None = None,
+        slow_seconds: float = 1.0,
+    ):
+        self.logger = logger
+        self.enabled = enabled
+        self.timestamp = timestamp
+        self.context = context
+        self.slow_seconds = slow_seconds
+
+    async def save(self, callback: Callable[..., T], event: E, *args, **kwargs) -> T:
+        """Run `callback(event, ...)` on Django's database thread and return its result.
+
+        Log a timing breakdown if the elapsed time since the event reaches `slow_seconds`, or on
+        every write while `enabled()` is true. Only the supplied context is logged from the event.
+        """
+        queued = time.monotonic()
+        timestamp = self.timestamp(event) if self.timestamp else None
+        age = (timezone.now() - timestamp).total_seconds() if timestamp else 0
+        result, timing = await measure_write(callback, event, *args, **kwargs)
+        if age + time.monotonic() - queued >= self.slow_seconds or (self.enabled and self.enabled()):
+            self.logger.info(
+                "PERF_TRACE label=%s%s before_ms=%.1f queue_ms=%.1f worker_ms=%.1f cpu_ms=%.1f queries=%d driver_ms=%.1f resume_ms=%.1f",
+                getattr(callback, "__name__", type(callback).__name__),
+                f" {self.context(event)}" if self.context else "",
+                age * 1000,
+                timing.queue * 1000,
+                timing.worker * 1000,
+                timing.cpu * 1000,
+                timing.queries,
+                timing.driver * 1000,
+                timing.resume * 1000,
+            )
+        return result
+
+    @contextmanager
+    def span(self, label: str):
+        """Use `with trace.span(label)` around part of a handler.
+
+        While `enabled()` is true, exiting the block writes elapsed milliseconds to standard error,
+        including when the operation fails.
+        """
+        if not self.enabled or not self.enabled():
+            yield
+            return
+        started_at = time.perf_counter()
+        try:
+            yield
+        finally:
+            elapsed_ms = (time.perf_counter() - started_at) * 1000
+            print(f"PERF_TRACE label={label} ms={elapsed_ms:.3f}", file=sys.stderr, flush=True)
+
+    def trace(self, label: str):
+        """Decorate a synchronous or async handler to time the entire call with `span(label)`."""
+
+        def decorate(func):
+            if not inspect.iscoroutinefunction(func):
+                return self.span(label)(func)
+
+            # The regular context manager would time only coroutine creation.
+            @wraps(func)
+            async def wrapped(*args, **kwargs):
+                with self.span(label):
+                    return await func(*args, **kwargs)
+
+            return wrapped
+
+        return decorate
+
+
 class EventBatch:
     """Collect related events for a single database write.
 
@@ -233,3 +323,124 @@ class Projection:
         # Wait for pending checks and their callbacks before shutting down the worker.
         if self._missing_finalize_tasks:
             await asyncio.gather(*tuple(self._missing_finalize_tasks), return_exceptions=False)
+
+
+State = TypeVar("State")
+Result = TypeVar("Result")
+
+
+@dataclass
+class Lease(Generic[State, Result]):
+    event_id: str
+    expires_at: datetime | None
+    state: State
+    published: Result | None = None
+
+
+class LeasedProjection(Projection, Generic[State, Result]):
+    """Keep a delayed event from completing a newer request for the same row.
+
+    A lease is the time until another worker can take over a row. Pass the rows eligible for renewal
+    and the name of their expiry field. Your worker claims the row and sends a request event.
+    Each instance remembers the request ID, expiry and application data until completion.
+    Supply `interrupted` to stop publication and completion when the worker loses ownership.
+
+    ![A package scan renews its lease and returns the installed Django version on completion](docs/images/lease.png)
+    """
+
+    def __init__(self, bus: EventBus, queryset: QuerySet, *, lease_field: str, interrupted: Callable[[], bool] | None = None):
+        super().__init__(bus)
+        self._rows = queryset
+        self._lease_field = lease_field
+        self._interrupted = interrupted
+        self._leases: dict[Hashable, Lease[State, Result]] = {}
+        self._ownership_lock = asyncio.Lock()
+
+    async def begin(self, key: Hashable, request: BaseEvent, expires_at: datetime | None, state: State) -> None:
+        """Call from the request handler after claiming a row. Use its primary key as `key`.
+
+        This replaces the previous request in memory. Pass the row's current expiry and any data
+        needed later by the writer, such as the options chosen for an export.
+        """
+        async with self._ownership_lock:
+            self._leases[key] = Lease(request.event_id, expires_at, state)
+
+    async def renew_lease(self, key: Hashable, lease_until: datetime) -> bool | None:
+        """Call on a worker heartbeat to extend the expiry in the database and in memory.
+
+        Returns `True` on success, `False` if the row or expiry no longer matches and `None` if
+        this instance has no active request for the key.
+        """
+        async with self._ownership_lock:
+            lease = self._leases.get(key)
+            if lease is None:
+                return None
+            # A heartbeat must only advance the observed expiry. Calling save() here
+            # would also change modification timestamps while a file is being written.
+            updated = await self._rows.filter(pk=key, **{self._lease_field: lease.expires_at}).aupdate(**{self._lease_field: lease_until})
+            if updated:
+                lease.expires_at = lease_until
+            return bool(updated)
+
+    def _owner(self, key: Hashable, event: BaseEvent) -> Lease[State, Result] | None:
+        lease = self._leases.get(key)
+        return lease if lease and lease.event_id == event.event_parent_id else None
+
+    async def publish(
+        self,
+        key: Hashable,
+        event: BaseEvent,
+        *,
+        prepare: Callable[[datetime | None], T | None],
+        write: Callable[[T, State], Result],
+        before: Callable[[], Awaitable[Any]] | None = None,
+    ) -> None:
+        """Call from a child event when the request has output ready to save.
+
+        After optional async work in `before()`, `prepare(expires_at)` runs on Django's database
+        thread. Check the row still belongs to this request and return the data to save or `None`
+        to skip it. Then `write(data, state)` runs on a separate thread so heartbeats can continue.
+        Only the original request receives the return value of `write`.
+        """
+        if self._interrupted is not None and self._interrupted():
+            return
+        async with self._ownership_lock:
+            lease = self._owner(key, event)
+        if lease is None:
+            return
+        if before is not None:
+            await before()
+        async with self._ownership_lock:
+            # Another handler may have claimed the row or renewed it while
+            # preparation waited for external data. Read the latest expiry here.
+            if self._owner(key, event) is not lease or (self._interrupted is not None and self._interrupted()):
+                return
+            prepared = await sync_to_async(prepare)(lease.expires_at)
+        if prepared is None:
+            return
+
+        def save():
+            try:
+                return write(prepared, lease.state)
+            finally:
+                close_old_connections()
+
+        result = await asyncio.to_thread(save)
+        async with self._ownership_lock:
+            if self._owner(key, event) is lease:
+                lease.published = result
+
+    async def finish(self, key: Hashable, event: BaseEvent) -> Lease[State, Result] | None:
+        """Consume the matching request once when its final child event arrives.
+
+        Use `expires_at`, `state` and `published` for your final database update. A stale, repeated or
+        interrupted completion returns `None` so the current worker can continue.
+        """
+        async with self._ownership_lock:
+            lease = self._owner(key, event)
+            if lease is None:
+                return None
+            del self._leases[key]
+        if self._interrupted is not None and self._interrupted():
+            return None
+        return lease

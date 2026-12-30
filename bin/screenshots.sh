@@ -86,5 +86,26 @@ send '[row async for row in packages.values_list("name", "version")]'
 sleep 0.1
 import -window "$window" "$out/batch.png"
 send 'await bus.destroy()'
+xdotool windowsize --sync --usehints "$window" 90 19
+xdotool key ctrl+l
+sleep 0.1
+send 'from datetime import timedelta'
+send 'from django.utils import timezone'
+send 'from django_abxbus import LeasedProjection'
+send 'from inventory.events import ScanCompletedEvent'
+send 'bus = EventBus()'
+send 'scan = LeasedProjection(bus, Package.objects.all(), lease_field="scan_until")'
+send 'request = await run_event_now(bus.emit(ScanEvent(names=["Django"])))'
+send 'until = timezone.now() + timedelta(minutes=1)'
+send 'await Package.objects.filter(pk="Django", scan_until=None).aupdate(scan_until=until)'
+send 'await scan.begin("Django", request, until, state=version("Django"))'
+send 'await scan.renew_lease("Django", until + timedelta(minutes=1))'
+send 'done = ScanCompletedEvent(event_parent_id=request.event_id)'
+send 'done = await run_event_now(bus.emit(done))'
+send 'lease = await scan.finish("Django", done)'
+send 'lease.state, lease.expires_at > until'
+sleep 0.1
+import -window "$window" "$out/lease.png"
+send 'await bus.destroy()'
 xdotool key ctrl+d
 wait "$term"
