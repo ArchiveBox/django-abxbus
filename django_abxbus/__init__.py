@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from abxbus import BaseEvent, EventBus
 
 T = TypeVar("T")
+E = TypeVar("E", bound="BaseEvent[Any]")
 
 
 def task_context() -> contextvars.Context:
@@ -147,7 +148,7 @@ class Projection:
         # needn't retain a lock for every row it has ever updated.
         return self._save_locks.setdefault(key, asyncio.Lock())
 
-    async def find_ancestor(self, event: BaseEvent, *event_types: type[BaseEvent]):
+    async def find_ancestor(self, event: BaseEvent, *event_types: type[E]) -> E | None:
         """Search retained history in order of preference without waiting for new events."""
         for event_type in event_types:
             ancestor = await self.bus.find(
