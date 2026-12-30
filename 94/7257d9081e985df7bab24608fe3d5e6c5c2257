@@ -1,0 +1,62 @@
+.github/workflows/tests.yml
+  s_4d5480e7cb9b7a::t_7a42cc05aaca02 1-60
+tests/test_projection.py
+  s_8416677980e302::t_77dc8f18b5d8bd 10,20,49,75,93,115,152,166,168,174-176,181-182
+  s_06443f41d0b963::t_062eac9bb4f6bf 1-9,11-19,21-48,50-74,76-92,94-114,116-151,153-165,167,169-173,177-180
+django_abxbus/__init__.py
+  s_4d5480e7cb9b7a::t_5f7029041d09cd 1-188
+tests/settings.py
+  s_06443f41d0b963::t_062eac9bb4f6bf 1-8
+README.md
+  s_4d5480e7cb9b7a::t_7a42cc05aaca02 1
+  s_4d5480e7cb9b7a::t_ea57efb490ad6f 2-46,50-85
+  s_4d5480e7cb9b7a::t_f7749004fff91b 47-49
+tests/inventory/models.py
+  s_06443f41d0b963::t_062eac9bb4f6bf 1-6
+.gitignore
+  s_4d5480e7cb9b7a::t_7a42cc05aaca02 1-7
+tests/inventory/events.py
+  s_4d5480e7cb9b7a::t_2aeb6c13527cef 4
+  s_06443f41d0b963::t_062eac9bb4f6bf 1-3,5-54,57-60
+  s_4d5480e7cb9b7a::t_7c42389a7da69e 55-56
+pyproject.toml
+  s_4d5480e7cb9b7a::t_7a42cc05aaca02 1-32
+LICENSE
+  s_4d5480e7cb9b7a::t_7a42cc05aaca02 1-21
+bin/screenshots.sh
+  s_4d5480e7cb9b7a::t_d759994390e3b9 1-86
+uv.lock
+  s_4d5480e7cb9b7a::t_2738f5af5bffcc 1-482
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "947257d9081e985df7bab24608fe3d5e6c5c2257",
+  "prompts": {},
+  "sessions": {
+    "s_06443f41d0b963": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c63b-b898-7de0-bf45-189a5b3b13fc",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    },
+    "s_4d5480e7cb9b7a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c5b7-d087-7771-acaf-9a46e7b66d73",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    },
+    "s_8416677980e302": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c49f-15a8-77f2-a3e0-aab440e165cc",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
