@@ -23,7 +23,9 @@ E = TypeVar("E", bound="BaseEvent[Any]")
 
 
 def task_context() -> contextvars.Context:
-    """Start independent work while retaining the caller's other context variables."""
+    # Copy the current context without the active event, handler or bus.
+    #
+    # Pass the result to `asyncio.create_task` as `context` to start an independent event chain.
     from abxbus import EventBus
 
     context = contextvars.copy_context()
@@ -35,7 +37,9 @@ def task_context() -> contextvars.Context:
 
 @asynccontextmanager
 async def db_context(*, serialize_sqlite: bool = False):
-    """Give concurrent tasks their own ORM thread unless they share a writer."""
+    # Use `async with` to give a task its own thread for Django database calls.
+    #
+    # Set `serialize_sqlite=True` to share a writer on SQLite. Nested calls reuse the current database thread.
     # SQLite allows a single writer. A synchronous caller may also already
     # own the thread and connection for an active transaction.
     if (serialize_sqlite and connection.vendor != "postgresql") or getattr(AsyncToSync.executors, "current", None):
@@ -52,13 +56,17 @@ async def db_context(*, serialize_sqlite: bool = False):
 
 
 def is_external_task_cancelled(error: asyncio.CancelledError) -> bool:
+    # Return `True` for cancellation outside abxbus’s handler abort and cancellation exceptions.
     from abxbus.event_handler import EventHandlerAbortedError, EventHandlerCancelledError
 
     return not isinstance(error, (EventHandlerAbortedError, EventHandlerCancelledError))
 
 
 async def run_event_now(event: BaseEvent, timeout: float | None = None):
-    """Run an emitted event and propagate any handler failures to the caller."""
+    """Await this after emitting an event when you need all handlers to finish before continuing.
+
+    Returns the event and propagates any handler error.
+    """
     await event.now(timeout=timeout)
     await event.wait(timeout=timeout)
     await event.event_results_list()
@@ -66,7 +74,11 @@ async def run_event_now(event: BaseEvent, timeout: float | None = None):
 
 
 async def drain_write(write: Coroutine[Any, Any, T]) -> T:
-    """Finish an outstanding write before propagating cancellation."""
+    """Wrap a database write in this call when cleanup must wait for the write to finish.
+
+    Returns the write’s result. If the caller is cancelled, the write finishes before cancellation
+    propagates.
+    """
     # Cancelling sync_to_async can discard a write queued behind another
     # transaction. Cleanup must see the reported outcome before releasing a lock.
     task = asyncio.create_task(write)
@@ -78,6 +90,12 @@ async def drain_write(write: Coroutine[Any, Any, T]) -> T:
 
 
 class WriteTiming(NamedTuple):
+    # Timing and SQL query count for one database operation.
+    #
+    # Times are in seconds. `queue` and `resume` measure waits before and after the worker runs. `worker`
+    # includes time in the database driver (`driver`). `cpu` measures thread CPU time and `queries` counts SQL
+    # calls.
+
     queue: float
     worker: float
     cpu: float
@@ -87,7 +105,11 @@ class WriteTiming(NamedTuple):
 
 
 async def measure_write(callback: Callable[..., T], *args, **kwargs) -> tuple[T, WriteTiming]:
-    """Run synchronous ORM work and measure elapsed seconds without recording inputs or SQL."""
+    """Call from an async handler to run a synchronous database function on Django’s database thread.
+
+    Returns the function’s result and a timing record. Read `queries` for the SQL call count and `worker`
+    for the total time spent in the worker thread in seconds.
+    """
     queued = time.monotonic()
     queries = 0
     driver = 0.0
@@ -115,7 +137,12 @@ async def measure_write(callback: Callable[..., T], *args, **kwargs) -> tuple[T,
 
 
 class EventBatch:
-    """Collect sibling events for one ORM write at a boundary chosen by the caller."""
+    """Collect related events for a single database write.
+
+    Create one batch when registering handlers. Call `batch.add(event)` as each item arrives. The batch
+    keeps items in memory by parent ID. When the bus emits a type in `flush_on`, the batch removes that
+    parent’s list and passes it to your synchronous `save` function.
+    """
 
     def __init__(self, bus: EventBus, save: Callable, *, flush_on: Iterable[type[BaseEvent]]):
         self._batches: dict[str, list[BaseEvent]] = {}
@@ -124,6 +151,7 @@ class EventBatch:
             bus.on(event, self.flush)
 
     def add(self, event: BaseEvent) -> None:
+        # Queue an event for its parent’s next batch. Raises `ValueError` if the event has no parent.
         if not event.event_parent_id:
             raise ValueError("Batched events need a parent")
         self._batches.setdefault(event.event_parent_id, []).append(event)
@@ -131,12 +159,18 @@ class EventBatch:
     async def flush(self, event: BaseEvent) -> None:
         # Pop before yielding so a second boundary cannot save this batch
         # twice or drain events belonging to a different parent.
+        # Save queued events with the same parent as `event`. An empty batch makes no database call.
         if event.event_parent_id and (events := self._batches.pop(event.event_parent_id, None)):
             await drain_write(self._save(events))
 
 
 class Projection:
-    """Share ordering and event history across a set of Django event handlers."""
+    """Subclass this to update Django rows when events arrive.
+
+    Create one instance per set of related handlers and register them on the bus. Each instance tracks locks
+    for pending writes and outstanding checks for missing events. Use `find_ancestor()` to look up the
+    request that triggered an event.
+    """
 
     def __init__(self, bus: EventBus):
         self.bus = bus
@@ -146,10 +180,17 @@ class Projection:
     def save_lock(self, key: Hashable) -> asyncio.Lock:
         # Holders and waiters keep strong references. A long-running process
         # needn't retain a lock for every row it has ever updated.
+        """Use `async with self.save_lock(key)` around updates to one row.
+
+        Handlers sharing the same instance and key wait for each other. The lock is released on leaving the
+        block. Use database constraints for updates from separate processes.
+        """
         return self._save_locks.setdefault(key, asyncio.Lock())
 
     async def find_ancestor(self, event: BaseEvent, *event_types: type[E]) -> E | None:
-        """Search retained history in order of preference without waiting for new events."""
+        # Look up a parent or earlier ancestor in the bus history.
+        #
+        # Try event types in order and return `None` if none match.
         for event_type in event_types:
             ancestor = await self.bus.find(
                 event_type,
@@ -167,7 +208,11 @@ class Projection:
         finalize: Callable[..., Awaitable],
         **filters,
     ) -> None:
-        """Run a callback if a request times out or finishes without a matching child."""
+        """Schedule an asynchronous check when a request should produce a child event.
+
+        The projection calls `finalize(request)` if the request times out or finishes without a match. Await
+        `flush_missing_finalizers()` before shutdown to let pending checks complete.
+        """
 
         async def when_done():
             try:
@@ -185,5 +230,6 @@ class Projection:
         task.add_done_callback(lambda done: self._missing_finalize_tasks.discard(done) or (None if done.cancelled() else done.exception()))
 
     async def flush_missing_finalizers(self) -> None:
+        # Wait for pending checks and their callbacks before shutting down the worker.
         if self._missing_finalize_tasks:
             await asyncio.gather(*tuple(self._missing_finalize_tasks), return_exceptions=False)
