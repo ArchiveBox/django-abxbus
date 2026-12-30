@@ -11,36 +11,40 @@ cd packages
 cp -r "$inventory" .
 echo 'INSTALLED_APPS.append("inventory")' >> packages/settings.py
 uv run python manage.py migrate --run-syncdb --no-input -v 0
-cat > "$work/bashrc" <<'RC'
-PS1='\[\e[1;36m\]\W \[\e[1;32m\]$\[\e[0m\] '
-export PYTHON_BASIC_REPL=1
-RC
 
-# Wait for the real shell prompt after each database operation so queued
-# keystrokes cannot appear in the output of the preceding command.
-send() {
-    local prompts
-    prompts=$(grep -aoF ">>> " "$work/terminal.log" | wc -l || true)
-    xdotool type --delay 1 -- "$1"
-    xdotool key Return
-    prompts=$((prompts + 1))
-    until [[ $(grep -aoF '>>> ' "$work/terminal.log" | wc -l) -ge $prompts ]]; do
-        if ! kill -0 "$term" 2>/dev/null || grep -aq Traceback "$work/terminal.log"; then
-            cat "$work/terminal.log"
+# X can map the window before the shell accepts keystrokes. Wait for Python
+# itself, both at startup and after each database operation.
+wait_for_prompt() {
+    local deadline=$((SECONDS + 15))
+    while true; do
+        if (( SECONDS >= deadline )) || ! kill -0 "$term" 2>/dev/null || grep -aqs Traceback "$work/terminal.log"; then
+            cat "$work/terminal.log" >&2
             exit 1
+        fi
+        if [[ -f "$work/terminal.log" && $(grep -aoF '>>> ' "$work/terminal.log" | wc -l) -ge $1 ]]; then
+            return
         fi
         sleep 0.05
     done
 }
 
+send() {
+    local prompts
+    prompts=$(grep -aoF '>>> ' "$work/terminal.log" | wc -l)
+    xdotool type --delay 1 -- "$1"
+    xdotool key Return
+    wait_for_prompt "$((prompts + 1))"
+}
+
+export PYTHON_BASIC_REPL=1 DJANGO_SETTINGS_MODULE=packages.settings
 xterm -u8 +lc -fa 'DejaVu Sans Mono' -fs 13 -geometry 90x15 -b 20 \
     -fg '#e2e8f0' -bg '#101923' -xrm 'XTerm*color10: #75d8a6' \
     -xrm 'XTerm*color14: #63d7ed' -xrm 'XTerm*color3: #f5cc72' \
-    -e script -qefc "bash --rcfile $work/bashrc -i" "$work/terminal.log" &
+    -e script -qefc 'exec uv run python -m asyncio' "$work/terminal.log" &
 term=$!
-window=$(xdotool search --sync --onlyvisible --pid "$term" | head -1)
+wait_for_prompt 1
+window=$(xdotool search --onlyvisible --pid "$term" | head -1)
 xdotool windowfocus "$window"
-send 'exec env DJANGO_SETTINGS_MODULE=packages.settings uv run python -m asyncio'
 send 'import django; django.setup()'
 send 'from abxbus import EventBus'
 send 'from django_abxbus import run_event_now'
