@@ -265,7 +265,8 @@ class Projection:
     def __init__(self, bus: EventBus):
         self.bus = bus
         self._save_locks: WeakValueDictionary[Hashable, asyncio.Lock] = WeakValueDictionary()
-        self._missing_finalize_tasks: set[asyncio.Task] = set()
+        self._missing_finalize_tasks: set[asyncio.Task[None]] = set()
+        self._missing_finalize_error: BaseException | None = None
 
     def save_lock(self, key: Hashable) -> asyncio.Lock:
         # Holders and waiters keep strong references. A long-running process
@@ -317,12 +318,25 @@ class Projection:
         # Waiting inside the handler itself would prevent request completion.
         task = asyncio.create_task(when_done())
         self._missing_finalize_tasks.add(task)
-        task.add_done_callback(lambda done: self._missing_finalize_tasks.discard(done) or (None if done.cancelled() else done.exception()))
+        task.add_done_callback(self._missing_finalize_done)
+
+    def _missing_finalize_done(self, task: asyncio.Task[None]) -> None:
+        # Workers may run for hours before flushing. Release completed tasks
+        # immediately but keep the first failure even if the bus is idle by then.
+        self._missing_finalize_tasks.discard(task)
+        if not task.cancelled():
+            error = task.exception()
+            if self._missing_finalize_error is None:
+                self._missing_finalize_error = error
 
     async def flush_missing_finalizers(self) -> None:
-        # Wait for pending checks and their callbacks before shutting down the worker.
-        if self._missing_finalize_tasks:
-            await asyncio.gather(*tuple(self._missing_finalize_tasks), return_exceptions=False)
+        """Finish all pending checks before raising the first failure, once."""
+        # A failed write must not let shutdown close the bus under its siblings.
+        while self._missing_finalize_tasks:
+            await asyncio.gather(*self._missing_finalize_tasks, return_exceptions=True)
+        if self._missing_finalize_error is not None:
+            error, self._missing_finalize_error = self._missing_finalize_error, None
+            raise error
 
 
 State = TypeVar("State")

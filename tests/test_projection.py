@@ -136,6 +136,38 @@ def test_missing_report():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("failed_before_flush", [True, False], ids=["before_flush", "during_flush"])
+def test_missing_report_write_failure(failed_before_flush):
+    Package.objects.create(name="django-haystack", version="")
+
+    @db_context()
+    async def run():
+        bus = EventBus()
+        scan = Scan(bus)
+
+        async def record_missing(request):
+            async with scan.save_lock(Package):
+                await Package.objects.acreate(name=request.names[0], version="")
+
+        try:
+            first, second = [await run_event_now(bus.emit(ScanEvent(names=[name]))) for name in ("django-haystack", "django-filter")]
+            # The first insert violates the primary key. Flushing must report
+            # it once and finish the other insert regardless of the timing.
+            scan.finalize_if_missing(first, PackageFoundEvent, record_missing)
+            if failed_before_flush:
+                await asyncio.wait(scan._missing_finalize_tasks)
+            scan.finalize_if_missing(second, PackageFoundEvent, record_missing)
+            with pytest.raises(IntegrityError):
+                await scan.flush_missing_finalizers()
+            assert not scan._missing_finalize_tasks
+            await scan.flush_missing_finalizers()
+        finally:
+            await bus.destroy()
+
+    asyncio.run(run())
+    assert Package.objects.get(pk="django-filter").version == ""
+
+
 def test_task_context_clears_inherited_handler_context():
     tenant = ContextVar("tenant")
     tenant.set("inventory")
