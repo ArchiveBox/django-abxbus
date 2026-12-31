@@ -10,7 +10,7 @@
 - **A task gets cancelled** · Finish its queued database write before cleanup reads the row.
 - **An import produces many items** · Group related events and write them together when their import finishes.
 
-![An event records the installed Django version in a database row](docs/images/package.png)
+![An event records the installed Django version in a database row](https://raw.githubusercontent.com/ArchiveBox/django-abxbus/main/docs/images/package.png)
 
 1. **Install**
 
@@ -73,11 +73,11 @@ flowchart LR
 - **Timing** · `measure_write` runs your synchronous function on Django’s ORM thread and returns its result, query count and elapsed times in seconds.
 - **Errors** · `run_event_now` waits for the emitted event and raises handler errors. `drain_write` lets a queued write finish before raising cancellation.
 
-![The database write returns the saved package, SQL query count and elapsed worker time](docs/images/timing.png)
+![The database write returns the saved package, SQL query count and elapsed worker time](https://raw.githubusercontent.com/ArchiveBox/django-abxbus/main/docs/images/timing.png)
 
-📦 **Batch writes** · `EventBatch(bus, save_packages, flush_on=[ScanCompletedEvent])` calls your save function once with the events added via `batch.add(event)` that share the completion event’s `event_parent_id`. [See the full example](tests/inventory/events.py).
+📦 **Batch writes** · `EventBatch(bus, save_packages, flush_on=[ScanCompletedEvent])` calls your save function once with the events added via `batch.add(event)` that share the completion event’s `event_parent_id`. [See the full example](https://github.com/ArchiveBox/django-abxbus/blob/main/tests/inventory/events.py).
 
-![The completed scan saves three installed packages together](docs/images/batch.png)
+![The completed scan saves three installed packages together](https://raw.githubusercontent.com/ArchiveBox/django-abxbus/main/docs/images/batch.png)
 
 - **Related events** · `find_ancestor` searches the bus history for the parent request. `finalize_if_missing` handles requests that time out or finish without a matching result.
 - **Worker tasks** · `task_context()` starts a separate event chain. `db_context()` manages the worker’s database connections. Use `serialize_sqlite=True` to share the SQLite writer.
@@ -90,7 +90,7 @@ flowchart LR
 
 ### `run_event_now`
 
-[`from django_abxbus import run_event_now`](django_abxbus/__init__.py#L73)
+[`from django_abxbus import run_event_now`](https://github.com/ArchiveBox/django-abxbus/blob/main/django_abxbus/__init__.py#L73)
 
 Await this after emitting an event when you need all handlers to finish before continuing.
 
@@ -100,7 +100,7 @@ Returns the event and propagates any handler error.
 
 ### `drain_write`
 
-[`from django_abxbus import drain_write`](django_abxbus/__init__.py#L84)
+[`from django_abxbus import drain_write`](https://github.com/ArchiveBox/django-abxbus/blob/main/django_abxbus/__init__.py#L84)
 
 Wrap a database write in this call when cleanup must wait for the write to finish.
 
@@ -111,7 +111,7 @@ propagates.
 
 ### `measure_write`
 
-[`from django_abxbus import measure_write`](django_abxbus/__init__.py#L115)
+[`from django_abxbus import measure_write`](https://github.com/ArchiveBox/django-abxbus/blob/main/django_abxbus/__init__.py#L115)
 
 Call from an async handler to run a synchronous database function on Django’s database thread.
 
@@ -122,7 +122,7 @@ for the total time spent in the worker thread in seconds.
 
 ### `WriteTrace`
 
-[`from django_abxbus import WriteTrace`](django_abxbus/__init__.py#L147)
+[`from django_abxbus import WriteTrace`](https://github.com/ArchiveBox/django-abxbus/blob/main/django_abxbus/__init__.py#L147)
 
 Measure how long an event waits for the database and how long its handler runs.
 
@@ -157,7 +157,7 @@ Decorate a synchronous or async handler to time the entire call with `span(label
 
 ### `EventBatch`
 
-[`from django_abxbus import EventBatch`](django_abxbus/__init__.py#L229)
+[`from django_abxbus import EventBatch`](https://github.com/ArchiveBox/django-abxbus/blob/main/django_abxbus/__init__.py#L229)
 
 Collect related events for a single database write.
 
@@ -169,7 +169,7 @@ parent’s list and passes it to your synchronous `save` function.
 
 ### `Projection`
 
-[`from django_abxbus import Projection`](django_abxbus/__init__.py#L257)
+[`from django_abxbus import Projection`](https://github.com/ArchiveBox/django-abxbus/blob/main/django_abxbus/__init__.py#L257)
 
 Subclass this to update Django rows when events arrive.
 
@@ -199,7 +199,7 @@ The projection calls `finalize(request)` if the request times out or finishes wi
 
 ### `LeasedProjection`
 
-[`from django_abxbus import LeasedProjection`](django_abxbus/__init__.py#L340)
+[`from django_abxbus import LeasedProjection`](https://github.com/ArchiveBox/django-abxbus/blob/main/django_abxbus/__init__.py#L340)
 
 Keep a delayed event from completing a newer request for the same row.
 
@@ -208,7 +208,7 @@ and the name of their expiry field. Your worker claims the row and sends a reque
 Each instance remembers the request ID, expiry and application data until completion.
 Supply `interrupted` to stop publication and completion when the worker loses ownership.
 
-![A package scan renews its lease and returns the installed Django version on completion](docs/images/lease.png)
+![A package scan renews its lease and returns the installed Django version on completion](https://raw.githubusercontent.com/ArchiveBox/django-abxbus/main/docs/images/lease.png)
 
 `LeasedProjection(bus, queryset, *, lease_field, interrupted=None)`
 
