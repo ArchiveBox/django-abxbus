@@ -212,7 +212,7 @@ def test_renew_during_publication(tmp_path):
             await scan.publish(
                 package.pk,
                 event,
-                prepare=lambda expiry: Package.objects.get(pk=package.pk, scan_until=expiry),
+                prepare=lambda expiry, name: Package.objects.get(pk=name, scan_until=expiry),
                 write=write,
             )
 
@@ -242,6 +242,48 @@ def test_renew_during_publication(tmp_path):
     assert output.read_text() == f"Django=={version('Django')}\n"
 
 
+def test_package_upgrade_during_scan(tmp_path):
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    from django_abxbus import LeasedProjection
+
+    until = timezone.now() + timedelta(minutes=1)
+    package = Package.objects.create(name="Django", version="5.1", scan_until=until)
+    output = tmp_path / "requirements.txt"
+
+    @db_context()
+    async def run():
+        bus = EventBus()
+        rows = Package.objects.filter(pk=package.pk)
+        scan = LeasedProjection(bus, rows, lease_field="scan_until")
+        try:
+            request = await run_event_now(bus.emit(ScanEvent(names=[package.pk])))
+            await scan.begin(package.pk, request, until, package.version)
+            complete = await run_event_now(bus.emit(ScanCompletedEvent(event_parent_id=request.event_id)))
+            # An upgrade can change the version without changing the lease.
+            # Do not publish the old version in a new requirements file.
+            await scan.publish(
+                package.pk,
+                complete,
+                before=lambda: rows.aupdate(version=version("Django")),
+                prepare=lambda expiry, original: rows.filter(scan_until=expiry, version=original).first(),
+                write=lambda row, original: output.write_text(f"{row.name}=={original}\n"),
+            )
+            lease = await scan.finish(package.pk, complete)
+            assert lease.expires_at == until
+            assert lease.state == "5.1"
+            assert lease.published is None
+        finally:
+            await bus.destroy()
+
+    asyncio.run(run())
+    package.refresh_from_db()
+    assert package.version == version("Django")
+    assert not output.exists()
+
+
 def test_stale_completion_cannot_change_the_next_scan():
     from datetime import timedelta
 
@@ -269,7 +311,9 @@ def test_stale_completion_cannot_change_the_next_scan():
                 return await run_event_now(bus.emit(ScanEvent(names=[package.pk])))
 
             # Discovery can yield to another request between reading the parent ID and saving a record.
-            await scan.publish(package.pk, stale, before=restart, prepare=lambda expiry: package, write=lambda row, name: row.delete())
+            await scan.publish(
+                package.pk, stale, before=restart, prepare=lambda expiry, name: package, write=lambda row, name: row.delete()
+            )
             assert await scan.finish(package.pk, stale) is None
             await Package.objects.filter(pk=package.pk).aupdate(scan_until=None)
             assert await scan.renew_lease(package.pk, until + timedelta(minutes=1)) is False

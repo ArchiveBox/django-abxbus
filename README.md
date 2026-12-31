@@ -234,10 +234,10 @@ this instance has no active request for the key.
 
 Call from a child event when the request has output ready to save.
 
-After optional async work in `before()`, `prepare(expires_at)` runs on Django's database
-thread. Check the row still belongs to this request and return the data to save or `None`
-to skip it. Then `write(data, state)` runs on a separate thread so heartbeats can continue.
-Only the original request receives the return value of `write`.
+After optional async work in `before()`, `prepare(expires_at, state)` runs on Django's database
+thread. Check the latest expiry and the original request options against the row. Return the data
+to save or `None` to skip it. Then `write(data, state)` runs on a separate thread so heartbeats
+can continue. Only the original request receives the return value of `write`.
 
 `async publish(key, event, *, prepare, write, before=None)`
 

@@ -391,16 +391,16 @@ class LeasedProjection(Projection, Generic[State, Result]):
         key: Hashable,
         event: BaseEvent,
         *,
-        prepare: Callable[[datetime | None], T | None],
+        prepare: Callable[[datetime | None, State], T | None],
         write: Callable[[T, State], Result],
         before: Callable[[], Awaitable[Any]] | None = None,
     ) -> None:
         """Call from a child event when the request has output ready to save.
 
-        After optional async work in `before()`, `prepare(expires_at)` runs on Django's database
-        thread. Check the row still belongs to this request and return the data to save or `None`
-        to skip it. Then `write(data, state)` runs on a separate thread so heartbeats can continue.
-        Only the original request receives the return value of `write`.
+        After optional async work in `before()`, `prepare(expires_at, state)` runs on Django's database
+        thread. Check the latest expiry and the original request options against the row. Return the data
+        to save or `None` to skip it. Then `write(data, state)` runs on a separate thread so heartbeats
+        can continue. Only the original request receives the return value of `write`.
         """
         if self._interrupted is not None and self._interrupted():
             return
@@ -412,10 +412,11 @@ class LeasedProjection(Projection, Generic[State, Result]):
             await before()
         async with self._ownership_lock:
             # Another handler may have claimed the row or renewed it while
-            # preparation waited for external data. Read the latest expiry here.
+            # preparation waited for external data. Match the latest expiry
+            # against the original request state, even when the row was edited.
             if self._owner(key, event) is not lease or (self._interrupted is not None and self._interrupted()):
                 return
-            prepared = await sync_to_async(prepare)(lease.expires_at)
+            prepared = await sync_to_async(prepare)(lease.expires_at, lease.state)
         if prepared is None:
             return
 
