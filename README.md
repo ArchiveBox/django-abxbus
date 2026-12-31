@@ -64,6 +64,7 @@
 
    report = PackageFoundEvent(name="Django", version=version("Django"))
 
+
    async def record_package():
        await run_event_now(bus.emit(report))
 
