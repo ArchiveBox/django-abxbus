@@ -1,0 +1,21 @@
+django_abxbus/__init__.py
+  s_4d5480e7cb9b7a::t_1c2287cf3d7a17 268-269,321-330,333-339
+tests/test_projection.py
+  s_4d5480e7cb9b7a::t_29561a1725a2f2 139-170
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "84c9e190f8fed0a3337b95595b0522df12bd0cc0",
+  "prompts": {},
+  "sessions": {
+    "s_4d5480e7cb9b7a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c5b7-d087-7771-acaf-9a46e7b66d73",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Nick Sweeting <git@sweeting.me>"
+    }
+  }
+}
