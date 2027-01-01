@@ -4,13 +4,12 @@
 ![Django 5.2+](https://img.shields.io/badge/Django-5.2%2B-0C4B33?logo=django&logoColor=white)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-306998?logo=python&logoColor=white)
 
-🔄 **Keep Django records up to date as work finishes.** A Python program can report each payment, shipment or imported file as an event on [abxbus](https://pypi.org/project/abxbus/). A **projection** listens for those events and updates the corresponding database rows.
+🔄 **Update Django records automatically when programs report events through [abxbus](https://github.com/ArchiveBox/abxbus).**
 
-- **Prevent overlapping edits.** Serialize writes to the same record while handlers for other records keep running.
-- **Save imports in batches.** Two imports can run at once. Each completion saves just the items from its own import.
-- **Handle interrupted work.** Let an in-flight write finish before cleanup. Mark a request incomplete if its expected result never arrives.
-- **Keep retries separate.** Track which worker request owns a record so an old completion can’t finish a newer attempt.
-- **Diagnose slow updates.** Compare time waiting for a database thread with time executing SQL and count the queries per event.
+- Group results by job and save them together.
+- Match late results to the correct job attempt.
+- Flag missing results and finish pending updates before shutdown.
+- Measure time spent waiting for database access and running queries.
 
 ![An event records the installed Django version in a database row](https://raw.githubusercontent.com/ArchiveBox/django-abxbus/main/docs/images/package.png)
 
@@ -36,7 +35,7 @@
        return Package.objects.update_or_create(name=event.name, defaults={"version": event.version})
    ```
 
-3. **Register the handler on your event bus**
+3. **Connect the event to the database update**
 
    ```python
    from abxbus import EventBus
@@ -78,26 +77,23 @@ flowchart LR
     D --> F[Query count and timing]
 ```
 
-- **Ordering** · `save_lock(key)` coordinates handlers on the same projection instance. Use database constraints to protect rows across processes.
-- **Timing** · `measure_write` runs your synchronous function on Django’s ORM thread and returns its result, query count and elapsed times in seconds.
-- **Errors** · `run_event_now` waits for the emitted event and raises handler errors. `drain_write` lets a queued write finish before raising cancellation.
+- **Ordering** · Use `save_lock(key)` on a projection (an event listener that updates Django records) to prevent overlapping edits to the same record. Use database constraints across processes.
+- **Timing** · `measure_write` reports how long the update took and how many queries it ran.
+- **Errors** · `run_event_now` reports failures to the calling command. `drain_write` waits for a pending write before cancelling.
 
 ![The database write returns the saved package, SQL query count and elapsed worker time](https://raw.githubusercontent.com/ArchiveBox/django-abxbus/main/docs/images/timing.png)
 
-📦 **Batch writes** · For a package inventory, collect the versions found during each scan. When a scan finishes, save all its rows with one call to Django’s `bulk_create()`. [Batch handler and model writes](https://github.com/ArchiveBox/django-abxbus/blob/main/tests/inventory/events.py)
+📦 **Batch writes** · Save the results of each scan together. [Batch handler and model writes](https://github.com/ArchiveBox/django-abxbus/blob/main/tests/inventory/events.py)
 
 ![The completed scan saves three installed packages together](https://raw.githubusercontent.com/ArchiveBox/django-abxbus/main/docs/images/batch.png)
-
-- **Related events** · `find_ancestor` searches the bus history for the parent request. `finalize_if_missing` handles requests that time out or finish without a matching result.
-- **Worker tasks** · `task_context()` starts a separate event chain. `db_context()` manages the worker’s database connections. Use `serialize_sqlite=True` to share the SQLite writer.
 
 [Django async queries](https://docs.djangoproject.com/en/5.2/topics/db/queries/#asynchronous-queries) · abxbus ([GitHub](https://github.com/ArchiveBox/abxbus), [PyPI](https://pypi.org/project/abxbus/)) · asgiref ([GitHub](https://github.com/django/asgiref), [PyPI](https://pypi.org/project/asgiref/))
 
 ## API Reference
 
 - **[Wait for handlers](https://github.com/ArchiveBox/django-abxbus/blob/main/django_abxbus/__init__.py#L73)** · `run_event_now()` propagates handler errors to the caller. Use `drain_write()` when cleanup must wait for a database operation to finish.
-- **[Trace slow writes](https://github.com/ArchiveBox/django-abxbus/blob/main/django_abxbus/__init__.py#L147)** · `WriteTrace` logs the SQL query count and elapsed times when a write takes longer than your threshold. Compare time waiting for a thread (`queue`), running the operation (`worker`), executing SQL within it (`driver`) and returning to the event loop (`resume`).
-- **[Group updates by request](https://github.com/ArchiveBox/django-abxbus/blob/main/django_abxbus/__init__.py#L229)** · `EventBatch` collects items in memory by `event_parent_id`. When a matching completion arrives, it passes that request’s items to your synchronous save function.
+- **[Trace slow writes](https://github.com/ArchiveBox/django-abxbus/blob/main/django_abxbus/__init__.py#L147)** · `WriteTrace` logs the SQL query count and elapsed times when a write takes longer than the configured threshold. Compare time waiting for a thread (`queue`), running the operation (`worker`), executing SQL within it (`driver`) and returning to the event loop (`resume`).
+- **[Group updates by request](https://github.com/ArchiveBox/django-abxbus/blob/main/django_abxbus/__init__.py#L229)** · `EventBatch` collects items in memory by `event_parent_id`. When a matching completion arrives, it passes that request’s items to the save function.
 - **[Recover a missing result](https://github.com/ArchiveBox/django-abxbus/blob/main/django_abxbus/__init__.py#L257)** · `Projection.finalize_if_missing()` schedules a check for a specific child event. Await `flush_missing_finalizers()` at shutdown to finish outstanding checks.
 
 ### `LeasedProjection`
