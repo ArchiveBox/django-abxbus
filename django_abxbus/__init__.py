@@ -76,7 +76,8 @@ async def run_event_now(event: BaseEvent, timeout: float | None = None):
     Returns the event and propagates any handler error.
     """
     await event.now(timeout=timeout)
-    await event.wait(timeout=timeout)
+    # now() also joins an event already claimed by the bus. Reading results
+    # separately is required because handler errors live on the event.
     await event.event_results_list()
     return event
 
@@ -357,18 +358,21 @@ class LeasedProjection(Projection, Generic[State, Result]):
     A lease is the time until another worker can take over a row. Pass the rows eligible for renewal
     and the name of their expiry field. Your worker claims the row and sends a request event.
     Each instance remembers the request ID, expiry and application data until completion.
-    Supply `interrupted` to stop publication and completion when the worker loses ownership.
+    Override `interrupted()` to stop publication and completion when the worker loses ownership.
 
     ![A package scan renews its lease and returns the installed Django version on completion](docs/images/lease.png)
     """
 
-    def __init__(self, bus: EventBus, queryset: QuerySet, *, lease_field: str, interrupted: Callable[[], bool] | None = None):
+    def __init__(self, bus: EventBus, queryset: QuerySet, *, lease_field: str):
         super().__init__(bus)
         self._rows = queryset
         self._lease_field = lease_field
-        self._interrupted = interrupted
         self._leases: dict[Hashable, Lease[State, Result]] = {}
         self._ownership_lock = asyncio.Lock()
+
+    def interrupted(self) -> bool:
+        """Return whether the worker has lost permission to publish its current work."""
+        return False
 
     async def begin(self, key: Hashable, request: BaseEvent, expires_at: datetime | None, state: State) -> None:
         """Call from the request handler after claiming a row. Use its primary key as `key`.
@@ -416,7 +420,7 @@ class LeasedProjection(Projection, Generic[State, Result]):
         to save or `None` to skip it. Then `write(data, state)` runs on a separate thread so heartbeats
         can continue. Only the original request receives the return value of `write`.
         """
-        if self._interrupted is not None and self._interrupted():
+        if self.interrupted():
             return
         async with self._ownership_lock:
             lease = self._owner(key, event)
@@ -428,7 +432,7 @@ class LeasedProjection(Projection, Generic[State, Result]):
             # Another handler may have claimed the row or renewed it while
             # preparation waited for external data. Match the latest expiry
             # against the original request state, even when the row was edited.
-            if self._owner(key, event) is not lease or (self._interrupted is not None and self._interrupted()):
+            if self._owner(key, event) is not lease or self.interrupted():
                 return
             prepared = await sync_to_async(prepare)(lease.expires_at, lease.state)
         if prepared is None:
@@ -440,9 +444,11 @@ class LeasedProjection(Projection, Generic[State, Result]):
             finally:
                 close_old_connections()
 
-        result = await asyncio.to_thread(save)
+        # A cancelled await cannot stop a filesystem writer in another thread.
+        # Finish it before the caller releases the attempt's resources.
+        result = await drain_write(asyncio.to_thread(save))
         async with self._ownership_lock:
-            if self._owner(key, event) is lease:
+            if self._owner(key, event) is lease and not self.interrupted():
                 lease.published = result
 
     async def finish(self, key: Hashable, event: BaseEvent) -> Lease[State, Result] | None:
@@ -456,6 +462,6 @@ class LeasedProjection(Projection, Generic[State, Result]):
             if lease is None:
                 return None
             del self._leases[key]
-        if self._interrupted is not None and self._interrupted():
+        if self.interrupted():
             return None
         return lease
