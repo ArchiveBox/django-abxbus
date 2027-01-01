@@ -31,9 +31,10 @@ E = TypeVar("E", bound="BaseEvent[Any]")
 
 
 def task_context() -> contextvars.Context:
-    # Copy the current context without the active event, handler or bus.
-    #
-    # Pass the result to `asyncio.create_task` as `context` to start an independent event chain.
+    """Copy the current context without the active event, handler or bus.
+
+    Pass the result to `asyncio.create_task` as `context` to start an independent event chain.
+    """
     from abxbus import EventBus
 
     context = contextvars.copy_context()
@@ -45,11 +46,12 @@ def task_context() -> contextvars.Context:
 
 @asynccontextmanager
 async def db_context(*, serialize_sqlite: bool = False):
-    # Use `async with` to give a task its own thread for Django database calls.
-    #
-    # Set `serialize_sqlite=True` to share a writer on SQLite. Nested calls reuse the current database thread.
-    # SQLite allows a single writer. A synchronous caller may also already
-    # own the thread and connection for an active transaction.
+    """Use `async with` to give a task its own thread for Django database calls.
+
+    Set `serialize_sqlite=True` to share a writer on SQLite. Nested calls reuse the current database thread.
+    SQLite allows a single writer. A synchronous caller may also already
+    own the thread and connection for an active transaction.
+    """
     if (serialize_sqlite and connection.vendor != "postgresql") or getattr(AsyncToSync.executors, "current", None):
         yield
         return
@@ -242,7 +244,7 @@ class EventBatch:
             bus.on(event, self.flush)
 
     def add(self, event: BaseEvent) -> None:
-        # Queue an event for its parent’s next batch. Raises `ValueError` if the event has no parent.
+        """Queue an event for its parent’s next batch. Raises `ValueError` if the event has no parent."""
         if not event.event_parent_id:
             raise ValueError("Batched events need a parent")
         self._batches.setdefault(event.event_parent_id, []).append(event)
@@ -251,6 +253,9 @@ class EventBatch:
         # Pop before yielding so a second boundary cannot save this batch
         # twice or drain events belonging to a different parent.
         # Save queued events with the same parent as `event`. An empty batch makes no database call.
+        """Take the batch with the same parent as `event` and wait for the save to finish. An empty
+        batch makes no database call. A second completion cannot save the same batch twice.
+        """
         if event.event_parent_id and (events := self._batches.pop(event.event_parent_id, None)):
             await drain_write(self._save(events))
 
@@ -280,9 +285,10 @@ class Projection:
         return self._save_locks.setdefault(key, asyncio.Lock())
 
     async def find_ancestor(self, event: BaseEvent, *event_types: type[E]) -> E | None:
-        # Look up a parent or earlier ancestor in the bus history.
-        #
-        # Try event types in order and return `None` if none match.
+        """Look up a parent or earlier ancestor in the bus history.
+
+        Try event types in order and return `None` if none match.
+        """
         for event_type in event_types:
             ancestor = await self.bus.find(
                 event_type,
@@ -353,14 +359,18 @@ class Lease(Generic[State, Result]):
 
 
 class LeasedProjection(Projection, Generic[State, Result]):
-    """Keep a delayed event from completing a newer request for the same row.
+    """When a worker takes a job, it reserves the row until a deadline. That reservation is called a **lease**.
+    LeasedProjection keeps a delayed event from completing a newer attempt at the same job.
 
-    A lease is the time until another worker can take over a row. Pass the rows eligible for renewal
-    and the name of their expiry field. Your worker claims the row and sends a request event.
-    Each instance remembers the request ID, expiry and application data until completion.
-    Override `interrupted()` to stop publication and completion when the worker loses ownership.
+    1. After claiming the row, call `begin()` with its ID, request event, deadline and settings for this attempt.
+    2. Call `renew_lease()` while the worker runs. A result of `False` means the row or deadline changed.
+    3. Use `publish()` to check ownership and prepare data on the database thread. The output writer runs
+    separately so lease renewals can continue.
+    4. Call `finish()` on completion. Only the matching request receives the saved result, once.
 
-    ![A package scan renews its lease and returns the installed Django version on completion](docs/images/lease.png)
+    ![A package scan renews its lease and returns the installed Django version on completion](https://raw.githubusercontent.com/ArchiveBox/django-abxbus/main/docs/images/lease.png)
+
+    [Worker example](tests/test_projection.py) · [Batch updates in Django](https://github.com/ArchiveBox/ArchiveBox/blob/dev/archivebox/services/archive_result_service.py) · [Worker leases](https://github.com/ArchiveBox/ArchiveBox/blob/dev/archivebox/services/snapshot_service.py)
     """
 
     def __init__(self, bus: EventBus, queryset: QuerySet, *, lease_field: str):
