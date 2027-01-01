@@ -66,7 +66,7 @@ async def db_context(*, serialize_sqlite: bool = False):
 
 
 def is_external_task_cancelled(error: asyncio.CancelledError) -> bool:
-    # Return `True` for cancellation outside abxbus’s handler abort and cancellation exceptions.
+    """Return `True` for cancellation outside abxbus’s handler abort and cancellation exceptions."""
     from abxbus.event_handler import EventHandlerAbortedError, EventHandlerCancelledError
 
     return not isinstance(error, (EventHandlerAbortedError, EventHandlerCancelledError))
@@ -101,11 +101,10 @@ async def drain_write(write: Coroutine[Any, Any, T]) -> T:
 
 
 class WriteTiming(NamedTuple):
-    # Timing and SQL query count for one database operation.
-    #
-    # Times are in seconds. `queue` and `resume` measure waits before and after the worker runs. `worker`
-    # includes time in the database driver (`driver`). `cpu` measures thread CPU time and `queries` counts SQL
-    # calls.
+    """Inspect the timings returned by `measure_write()`. Durations are in seconds. `queue` and `resume`
+    measure waits before and after the worker runs. `worker` includes the time spent in the database driver
+    (`driver`). `cpu` measures thread CPU time and `queries` counts SQL calls.
+    """
 
     queue: float
     worker: float
@@ -352,6 +351,8 @@ Result = TypeVar("Result")
 
 @dataclass
 class Lease(Generic[State, Result]):
+    """Track the event, expiry and application state of a single `LeasedProjection` attempt. `published` holds its saved result."""
+
     event_id: str
     expires_at: datetime | None
     state: State
