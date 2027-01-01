@@ -97,15 +97,22 @@ flowchart LR
 
 [`from django_abxbus import task_context`](https://github.com/ArchiveBox/django-abxbus/blob/main/django_abxbus/__init__.py#L33)
 
+```text
+def task_context() -> contextvars.Context: ...
+```
+
 Copy the current context without the active event, handler or bus.
 
 Pass the result to `asyncio.create_task` as `context` to start an independent event chain.
 
-`task_context() -> contextvars.Context`
-
 ### `db_context`
 
 [`from django_abxbus import db_context`](https://github.com/ArchiveBox/django-abxbus/blob/main/django_abxbus/__init__.py#L48)
+
+```text
+@asynccontextmanager
+async def db_context(*, serialize_sqlite: bool = False): ...
+```
 
 Use `async with` to give a task its own thread for Django database calls.
 
@@ -113,50 +120,67 @@ Set `serialize_sqlite=True` to share a writer on SQLite. Nested calls reuse the 
 SQLite allows a single writer. A synchronous caller may also already
 own the thread and connection for an active transaction.
 
-`async db_context(*, serialize_sqlite: bool = False)`
-
 ### `run_event_now`
 
 [`from django_abxbus import run_event_now`](https://github.com/ArchiveBox/django-abxbus/blob/main/django_abxbus/__init__.py#L75)
+
+```text
+async def run_event_now(event: BaseEvent, timeout: float | None = None): ...
+```
 
 Await this after emitting an event when you need all handlers to finish before continuing.
 
 Returns the event and propagates any handler error.
 
-`async run_event_now(event: BaseEvent, timeout: float | None = None)`
-
 ### `drain_write`
 
 [`from django_abxbus import drain_write`](https://github.com/ArchiveBox/django-abxbus/blob/main/django_abxbus/__init__.py#L87)
+
+```text
+async def drain_write(write: Coroutine[Any, Any, T]) -> T: ...
+```
 
 Wrap a database write in this call when cleanup must wait for the write to finish.
 
 Returns the write’s result. If the caller is cancelled, the write finishes before cancellation
 propagates.
 
-`async drain_write(write: Coroutine[Any, Any, T]) -> T`
-
 ### `measure_write`
 
 [`from django_abxbus import measure_write`](https://github.com/ArchiveBox/django-abxbus/blob/main/django_abxbus/__init__.py#L118)
+
+```text
+async def measure_write(
+    callback: Callable[..., T], *args, **kwargs,
+) -> tuple[T, WriteTiming]: ...
+```
 
 Call from an async handler to run a synchronous database function on Django’s database thread.
 
 Returns the function’s result and a timing record. Read `queries` for the SQL call count and `worker`
 for the total time spent in the worker thread in seconds.
 
-`async measure_write(callback, *args, **kwargs)`
-
 ### `WriteTrace`
 
 [`from django_abxbus import WriteTrace`](https://github.com/ArchiveBox/django-abxbus/blob/main/django_abxbus/__init__.py#L150)
+
+```text
+class WriteTrace(Generic[E]):
+    def __init__(
+        self, logger: logging.Logger, *, enabled: Callable[[], bool] | None = None,
+        timestamp: Callable[[E], datetime | None] | None = None,
+        context: Callable[[E], str] | None = None, slow_seconds: float = 1.0,
+    ): ...
+    async def save(self, callback: Callable[..., T], event: E, *args, **kwargs) -> T: ...
+    @contextmanager
+    def span(self, label: str): ...
+    def trace(self, label: str): ...
+```
 
 Measure how long an event waits for the database and how long its handler runs.
 
 Create one instance for related handlers. Supply a logger and, optionally, functions that return
 the event's timestamp and a safe label for the log. Timings and SQL counts belong to each call.
-
-`WriteTrace(logger, *, enabled=None, timestamp=None, context=None, slow_seconds=1.0)`
 
 #### `WriteTrace.save`
 
@@ -165,8 +189,6 @@ Run `callback(event, ...)` on Django's database thread and return its result.
 Log a timing breakdown if the elapsed time since the event reaches `slow_seconds`, or on
 every write while `enabled()` is true. Only the supplied context is logged from the event.
 
-`async save(callback: Callable[..., T], event: E, *args, **kwargs) -> T`
-
 #### `WriteTrace.span`
 
 Use `with trace.span(label)` around part of a handler.
@@ -174,17 +196,22 @@ Use `with trace.span(label)` around part of a handler.
 While `enabled()` is true, exiting the block writes elapsed milliseconds to standard error,
 including when the operation fails.
 
-`span(label: str)`
-
 #### `WriteTrace.trace`
 
 Decorate a synchronous or async handler to time the entire call with `span(label)`.
 
-`trace(label: str)`
-
 ### `EventBatch`
 
 [`from django_abxbus import EventBatch`](https://github.com/ArchiveBox/django-abxbus/blob/main/django_abxbus/__init__.py#L232)
+
+```text
+class EventBatch:
+    def __init__(
+        self, bus: EventBus, save: Callable, *, flush_on: Iterable[type[BaseEvent]],
+    ): ...
+    def add(self, event: BaseEvent) -> None: ...
+    async def flush(self, event: BaseEvent) -> None: ...
+```
 
 Collect related events for a single database write.
 
@@ -192,32 +219,36 @@ Create one batch when registering handlers. Call `batch.add(event)` as each item
 keeps items in memory by parent ID. When the bus emits a type in `flush_on`, the batch removes that
 parent’s list and passes it to your synchronous `save` function.
 
-`EventBatch(bus: EventBus, save: Callable, *, flush_on: Iterable[type[BaseEvent]])`
-
 #### `EventBatch.add`
 
 Queue an event for its parent’s next batch. Raises `ValueError` if the event has no parent.
-
-`add(event: BaseEvent) -> None`
 
 #### `EventBatch.flush`
 
 Take the batch with the same parent as `event` and wait for the save to finish. An empty
 batch makes no database call. A second completion cannot save the same batch twice.
 
-`async flush(event: BaseEvent) -> None`
-
 ### `Projection`
 
 [`from django_abxbus import Projection`](https://github.com/ArchiveBox/django-abxbus/blob/main/django_abxbus/__init__.py#L263)
+
+```text
+class Projection:
+    def __init__(self, bus: EventBus): ...
+    def save_lock(self, key: Hashable) -> asyncio.Lock: ...
+    async def find_ancestor(self, event: BaseEvent, *event_types: type[E]) -> E | None: ...
+    def finalize_if_missing(
+        self, request: BaseEvent, event_type: type[BaseEvent],
+        finalize: Callable[..., Awaitable], **filters,
+    ) -> None: ...
+    async def flush_missing_finalizers(self) -> None: ...
+```
 
 Subclass this to update Django rows when events arrive.
 
 Create one instance per set of related handlers and register them on the bus. Each instance tracks locks
 for pending writes and outstanding checks for missing events. Use [`find_ancestor()`](#projectionfind_ancestor) to look up the
 request that triggered an event.
-
-`Projection(bus: EventBus)`
 
 #### `Projection.save_lock`
 
@@ -226,15 +257,11 @@ Use `async with self.save_lock(key)` around updates to one row.
 Handlers sharing the same instance and key wait for each other. The lock is released on leaving the
 block. Use database constraints for updates from separate processes.
 
-`save_lock(key: Hashable) -> asyncio.Lock`
-
 #### `Projection.find_ancestor`
 
 Look up a parent or earlier ancestor in the bus history.
 
 Try event types in order and return `None` if none match.
-
-`async find_ancestor(event: BaseEvent, *event_types: type[E]) -> E | None`
 
 #### `Projection.finalize_if_missing`
 
@@ -243,17 +270,31 @@ Schedule an asynchronous check when a request should produce a child event.
 The projection calls `finalize(request)` if the request times out or finishes without a match. Await
 [`flush_missing_finalizers()`](#projectionflush_missing_finalizers) before shutdown to let pending checks complete.
 
-`finalize_if_missing(request, event_type, finalize, **filters)`
-
 #### `Projection.flush_missing_finalizers`
 
 Finish all pending checks before raising the first failure, once.
 
-`async flush_missing_finalizers() -> None`
-
 ### `LeasedProjection`
 
 [`from django_abxbus import LeasedProjection`](https://github.com/ArchiveBox/django-abxbus/blob/main/django_abxbus/__init__.py#L361)
+
+```text
+class LeasedProjection(Projection, Generic[State, Result]):
+    def __init__(self, bus: EventBus, queryset: QuerySet, *, lease_field: str): ...
+    def interrupted(self) -> bool: ...
+    async def begin(
+        self, key: Hashable, request: BaseEvent, expires_at: datetime | None,
+        state: State,
+    ) -> None: ...
+    async def renew_lease(self, key: Hashable, lease_until: datetime) -> bool | None: ...
+    async def publish(
+        self, key: Hashable, event: BaseEvent, *,
+        prepare: Callable[[datetime | None, State], T | None],
+        write: Callable[[T, State], Result],
+        before: Callable[[], Awaitable[Any]] | None = None,
+    ) -> None: ...
+    async def finish(self, key: Hashable, event: BaseEvent) -> Lease[State, Result] | None: ...
+```
 
 When a worker takes a job, it reserves the row until a deadline. That reservation is called a **lease**.
 LeasedProjection keeps a delayed event from completing a newer attempt at the same job.
@@ -268,13 +309,9 @@ separately so lease renewals can continue.
 
 [Worker example](https://github.com/ArchiveBox/django-abxbus/blob/main/tests/test_projection.py) · [Batch updates in Django](https://github.com/ArchiveBox/ArchiveBox/blob/dev/archivebox/services/archive_result_service.py) · [Worker leases](https://github.com/ArchiveBox/ArchiveBox/blob/dev/archivebox/services/snapshot_service.py)
 
-`LeasedProjection(bus: EventBus, queryset: QuerySet, *, lease_field: str)`
-
 #### `LeasedProjection.interrupted`
 
 Return whether the worker has lost permission to publish its current work.
-
-`interrupted() -> bool`
 
 #### `LeasedProjection.begin`
 
@@ -283,16 +320,12 @@ Call from the request handler after claiming a row. Use its primary key as `key`
 This replaces the previous request in memory. Pass the row's current expiry and any data
 needed later by the writer, such as the options chosen for an export.
 
-`async begin(key, request, expires_at, state)`
-
 #### `LeasedProjection.renew_lease`
 
 Call on a worker heartbeat to extend the expiry in the database and in memory.
 
 Returns `True` on success, `False` if the row or expiry no longer matches and `None` if
 this instance has no active request for the key.
-
-`async renew_lease(key: Hashable, lease_until: datetime) -> bool | None`
 
 #### `LeasedProjection.publish`
 
@@ -303,13 +336,9 @@ thread. Check the latest expiry and the original request options against the row
 to save or `None` to skip it. Then `write(data, state)` runs on a separate thread so heartbeats
 can continue. Only the original request receives the return value of `write`.
 
-`async publish(key, event, *, prepare, write, before=None)`
-
 #### `LeasedProjection.finish`
 
 Consume the matching request once when its final child event arrives.
 
 Use `expires_at`, `state` and `published` for your final database update. A stale, repeated or
 interrupted completion returns `None` so the current worker can continue.
-
-`async finish(key: Hashable, event: BaseEvent) -> Lease[State, Result] | None`
